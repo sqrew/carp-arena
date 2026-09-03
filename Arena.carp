@@ -1,0 +1,157 @@
+(system-include "stdlib.h")
+(system-include "stdio.h")
+(system-include "stdalign.h")
+(system-include "string.h")
+(system-include "stdint.h")
+(system-include "limits.h")
+
+(register CARP_MALLOC (Fn [Long] (Ptr Byte)))
+(register CARP_FREE (Fn [(Ptr Byte)] ()))
+
+(doc Arena "A fast, zero-overhead bump allocator with absolute pointer alignment, 64-bit scaling, and scoped checkpoints.")
+(defmodule Arena
+  (deftype T [
+    memory (Ptr Byte)
+    capacity Long
+    cursor Long
+  ])
+
+  (doc init "Initializes a new Arena with a specific capacity in bytes (64-bit).")
+  (defn init [capacity-bytes]
+    (let [mem (CARP_MALLOC capacity-bytes)]
+      (T.init mem capacity-bytes 0l)))
+
+  (doc clear "Resets the arena's cursor to 0, invalidating all current allocations.")
+  (defn clear [arena]
+    (T.set-cursor! arena 0l))
+
+  (doc save "Returns a checkpoint marker of the current cursor position.")
+  (defn save [arena]
+    @(T.cursor arena))
+
+  (doc restore "Safely restores the arena cursor to a previously saved checkpoint.")
+  (defn restore [arena checkpoint]
+    (if (and (>= checkpoint 0l) (<= checkpoint @(T.cursor arena)))
+      (T.set-cursor! arena checkpoint)
+      (do
+        (println* "[Arena] Invalid checkpoint restore attempt!")
+        (System.abort))))
+
+  (doc free "Frees the backing buffer of the arena and consumes the instance to prevent use-after-free.")
+  (deftemplate free (Fn [Arena.T] ())
+    "void $NAME(ArenaT arena)"
+    "$DECL {
+        if (arena.memory) {
+            CARP_FREE(arena.memory);
+        }
+    }")
+
+  (doc alloc "Allocates a flat/POD value into aligned arena memory. Handles alignment automatically.")
+  (deftemplate alloc (Fn [(Ref Arena.T) a] (Ptr a))
+    "$a* $NAME(ArenaT *arena, $a value)"
+    "$DECL {
+        if (arena->cursor < 0 || !arena->memory) { puts(\"[Arena] Invalid cursor or unallocated memory\"); abort(); }
+        uintptr_t base = (uintptr_t)arena->memory;
+        uintptr_t current = base + (size_t)arena->cursor;
+        size_t align = _Alignof($a);
+        uintptr_t padding = (align - (current % align)) % align;
+        uintptr_t aligned = current + padding;
+        size_t offset = aligned - base;
+        
+        if (offset > (size_t)arena->capacity || sizeof($a) > (size_t)arena->capacity - offset || offset + sizeof($a) > (size_t)LONG_MAX) {
+            puts(\"[Arena] Out Of Memory!\");
+            abort();
+        }
+        
+        size_t new_cursor = offset + sizeof($a);
+        $a* ptr = ($a*)aligned;
+        *ptr = value;
+        arena->cursor = (long)new_cursor;
+        return ptr;
+    }")
+
+  (doc alloc-raw "Allocates raw uninitialized bytes with explicit power-of-two alignment.")
+  (deftemplate alloc-raw (Fn [(Ref Arena.T) Long Long] (Ptr Byte))
+    "uint8_t* $NAME(ArenaT *arena, long size, long align)"
+    "$DECL {
+        if (arena->cursor < 0 || !arena->memory || size < 0 || align <= 0 || (align & (align - 1)) != 0) {
+            puts(\"[Arena] Invalid raw alloc parameters\");
+            abort();
+        }
+        uintptr_t base = (uintptr_t)arena->memory;
+        uintptr_t current = base + (size_t)arena->cursor;
+        size_t alignment = (size_t)align;
+        uintptr_t padding = (alignment - (current % alignment)) % alignment;
+        uintptr_t aligned = current + padding;
+        size_t offset = aligned - base;
+        
+        if (offset > (size_t)arena->capacity || (size_t)size > (size_t)arena->capacity - offset || offset + (size_t)size > (size_t)LONG_MAX) {
+            puts(\"[Arena] Out Of Memory (Raw)!\");
+            abort();
+        }
+        
+        arena->cursor = (long)(offset + (size_t)size);
+        return (uint8_t*)aligned;
+    }")
+
+  (doc alloc-array "Allocates an uninitialized contiguous block for count elements.")
+  (deftemplate alloc-array (Fn [(Ref Arena.T) Long] (Ptr a))
+    "$a* $NAME(ArenaT *arena, long count)"
+    "$DECL {
+        if (arena->cursor < 0 || !arena->memory || count < 0) { puts(\"[Arena] Invalid array parameters\"); abort(); }
+        if (sizeof($a) > 0 && (size_t)count > (size_t)arena->capacity / sizeof($a)) {
+            puts(\"[Arena] Array allocation size overflow\");
+            abort();
+        }
+        uintptr_t base = (uintptr_t)arena->memory;
+        uintptr_t current = base + (size_t)arena->cursor;
+        size_t align = _Alignof($a);
+        uintptr_t padding = (align - (current % align)) % align;
+        uintptr_t aligned = current + padding;
+        size_t offset = aligned - base;
+        size_t total_size = sizeof($a) * (size_t)count;
+        
+        if (offset > (size_t)arena->capacity || total_size > (size_t)arena->capacity - offset || offset + total_size > (size_t)LONG_MAX) {
+            puts(\"[Arena] Out Of Memory (Array)!\");
+            abort();
+        }
+        
+        arena->cursor = (long)(offset + total_size);
+        return ($a*)aligned;
+    }")
+
+  (doc calloc-array "Allocates a zeroed contiguous block for count elements.")
+  (deftemplate calloc-array (Fn [(Ref Arena.T) Long] (Ptr a))
+    "$a* $NAME(ArenaT *arena, long count)"
+    "$DECL {
+        if (arena->cursor < 0 || !arena->memory || count < 0) { puts(\"[Arena] Invalid calloc parameters\"); abort(); }
+        if (sizeof($a) > 0 && (size_t)count > (size_t)arena->capacity / sizeof($a)) {
+            puts(\"[Arena] Calloc allocation size overflow\");
+            abort();
+        }
+        uintptr_t base = (uintptr_t)arena->memory;
+        uintptr_t current = base + (size_t)arena->cursor;
+        size_t align = _Alignof($a);
+        uintptr_t padding = (align - (current % align)) % align;
+        uintptr_t aligned = current + padding;
+        size_t offset = aligned - base;
+        size_t total_size = sizeof($a) * (size_t)count;
+        
+        if (offset > (size_t)arena->capacity || total_size > (size_t)arena->capacity - offset || offset + total_size > (size_t)LONG_MAX) {
+            puts(\"[Arena] Out Of Memory (Calloc)!\");
+            abort();
+        }
+        
+        $a* ptr = ($a*)aligned;
+        memset(ptr, 0, total_size);
+        arena->cursor = (long)(offset + total_size);
+        return ptr;
+    }")
+)
+
+(defmacro with-scope [arena :rest body]
+  `(let [__arena_internal_ref__ &%arena
+         __arena_internal_cp__ (Arena.save __arena_internal_ref__)]
+     (let-do [__arena_internal_res__ (do %@body)]
+       (Arena.restore __arena_internal_ref__ __arena_internal_cp__)
+       __arena_internal_res__)))
