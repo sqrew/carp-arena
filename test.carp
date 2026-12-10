@@ -1,0 +1,40 @@
+(load "Arena.carp")
+
+(deftype Player [x Float y Float name String])
+
+(defn main []
+  ;; Use 'l' suffix for 64-bit Long capacity (e.g. 1024 bytes)
+  (let [arena (Arena.init 1024l)]
+    (do
+      ;; Allocate a single 1-byte Byte to intentionally misalign the cursor
+      (let [byte-ptr (Arena.alloc &arena 255b)]
+        (println* "Allocated Byte (Address): " byte-ptr))
+        
+      (println* "Cursor is at: " @(Arena.T.cursor &arena) " (Expect 1)")
+
+      ;; Allocate an 8-byte Long. The arena should auto-pad the cursor from 1 to 8!
+      (let [long-ptr (Arena.alloc &arena 1000000l)]
+        (println* "Allocated Long (Address): " long-ptr))
+      
+      (println* "Cursor is at: " @(Arena.T.cursor &arena) " (Expect 16 = 8 padding + 8 size)")
+      
+      ;; Allocate an Array of 100 floats
+      (let [float-array-ptr (the (Ptr Float) (Arena.calloc-array &arena 100l))]
+        (println* "Allocated 100 Zeroed Floats (Address): " float-array-ptr))
+        
+      (println* "Cursor is at: " @(Arena.T.cursor &arena) " (Expect 416 = 16 + 400)")
+      ;; Save a checkpoint before raw allocation
+      (with-scope arena
+        ;; Allocate 50 raw bytes, aligned to 8 bytes to prevent SIMD faults
+        (let [raw-ptr (Arena.alloc-raw &arena 50l 8l)]
+          (println* "Allocated 50 Raw Bytes (Address): " raw-ptr))
+        
+        (println* "Cursor is at: " @(Arena.T.cursor &arena) " (Expect 466 = 416 + 50)")
+      )
+      (println* "Cursor restored to: " @(Arena.T.cursor &arena) " (Expect 416)")
+
+      (Arena.clear &arena)
+      (println* "Arena Cursor after clear: " @(Arena.T.cursor &arena) " bytes")
+      
+      (Arena.free arena)
+      )))
